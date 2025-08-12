@@ -1,0 +1,388 @@
+package controller.staff;
+
+import DAO.RequestDAO;
+import DAO.TaskLogDAO;
+import model.RequestDetailItem;
+import model.Users;
+import model.TaskLog;
+import model.RequestList;
+
+import jakarta.servlet.ServletException;
+import jakarta.servlet.annotation.WebServlet;
+import jakarta.servlet.http.*;
+
+import java.io.IOException;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.util.*;
+
+import dal.DBContext;
+
+@WebServlet("/taskUpdate")
+public class TaskUpdateServlet extends HttpServlet {
+
+    private TaskLogDAO taskLogDAO = new TaskLogDAO();
+
+    private RequestDAO requestDAO() {
+        return new RequestDAO();
+    }
+
+    private boolean isAuthorized(int roleId) {
+        return roleId == 1 || roleId == 2 || roleId == 3;
+    }
+
+    @Override
+    protected void doGet(HttpServletRequest request, HttpServletResponse response)
+            throws ServletException, IOException {
+
+        HttpSession session = request.getSession();
+        Users user = (Users) session.getAttribute("currentUser");
+
+        if (user == null || !isAuthorized(user.getRoleId())) {
+            response.sendRedirect("login.jsp");
+            return;
+        }
+
+        String requestIdStr = request.getParameter("requestId");
+        if (requestIdStr == null || requestIdStr.isEmpty()) {
+            response.sendRedirect(request.getContextPath() + "/tasklist");
+            return;
+        }
+
+        try {
+            int requestId = Integer.parseInt(requestIdStr);
+
+            RequestDAO dao = requestDAO();
+            RequestList requestInfo = dao.getRequestById(requestId);
+            List<RequestDetailItem> items = dao.getRequestDetails(requestId);
+
+            if (requestInfo == null || items.isEmpty()) {
+                session.setAttribute("errorMessage", "Request not found.");
+                response.sendRedirect(request.getContextPath() + "/tasklist");
+                return;
+            }
+
+            if ("Pending".equalsIgnoreCase(requestInfo.getStatus())) {
+                session.setAttribute("errorMessage", "This request is still pending and cannot be processed.");
+                response.sendRedirect(request.getContextPath() + "/tasklist");
+                return;
+            }
+
+            List<TaskLog> taskLogs;
+            try (Connection conn = new DBContext().getConnection()) {
+                taskLogs = taskLogDAO.getGroupedTaskLogsByRequestId(conn, requestId);
+            }
+
+            List<String> incompleteItems = new ArrayList<>();
+            for (RequestDetailItem item : items) {
+                if (item.getActualQuantity() < item.getQuantity()) {
+                    incompleteItems.add(item.getMaterialName());
+                }
+            }
+
+            request.setAttribute("createdBy", requestInfo.getRequestedByName());
+            request.setAttribute("createdAt", requestInfo.getRequestDate());
+
+            boolean submitted = "true".equals(request.getParameter("submitted"));
+            if (submitted) {
+                String successMessage = (String) session.getAttribute("successMessage");
+                String errorMessage = (String) session.getAttribute("errorMessage");
+
+                if (successMessage != null) {
+                    request.setAttribute("successMessage", successMessage);
+                    session.removeAttribute("successMessage");
+                }
+                if (errorMessage != null) {
+                    request.setAttribute("errorMessage", errorMessage);
+                    session.removeAttribute("errorMessage");
+                }
+            }
+
+            request.setAttribute("requestId", requestId);
+            request.setAttribute("requestDetails", items);
+            request.setAttribute("taskLogs", taskLogs);
+            request.setAttribute("requestType", items.get(0).getRequestTypeName());
+            request.setAttribute("note", items.get(0).getNote());
+            request.setAttribute("requestStatus", items.get(0).getStatus());
+            request.setAttribute("incompleteItems", incompleteItems);
+
+            request.setAttribute("pageContent", "/taskUpdate.jsp");
+            request.getRequestDispatcher("layout/layout.jsp").forward(request, response);
+
+        } catch (NumberFormatException | SQLException e) {
+            e.printStackTrace();
+            session.setAttribute("errorMessage", "Error loading request details");
+            response.sendRedirect(request.getContextPath() + "/tasklist");
+        }
+    }
+
+    @Override
+    protected void doPost(HttpServletRequest request, HttpServletResponse response)
+            throws ServletException, IOException {
+
+        HttpSession session = request.getSession();
+        Users user = (Users) session.getAttribute("currentUser");
+
+        if (user == null || !isAuthorized(user.getRoleId())) {
+            response.sendRedirect("login.jsp");
+            return;
+        }
+
+        String action = request.getParameter("action");
+        String requestIdStr = request.getParameter("requestId");
+
+        if (requestIdStr == null || requestIdStr.isEmpty()) {
+            response.sendRedirect(request.getContextPath() + "/tasklist");
+            return;
+        }
+
+        try {
+            int requestId = Integer.parseInt(requestIdStr);
+
+            if ("createSlip".equals(action)) {
+                handleCreateSlip(request, response, requestId, user);
+            } else if ("signSlip".equals(action)) {
+                handleSignSlip(request, response, requestId, user);
+            } else if ("completeAnyway".equals(action)) {
+                handleCompleteAnyway(request, response, requestId, user);
+            }
+
+        } catch (NumberFormatException e) {
+            e.printStackTrace();
+            response.sendRedirect(request.getContextPath() + "/tasklist");
+        }
+    }
+
+    private void handleCompleteAnyway(HttpServletRequest request, HttpServletResponse response,
+                                      int requestId, Users user) throws IOException {
+        HttpSession session = request.getSession();
+
+        try (Connection conn = new DBContext().getConnection()) {
+            RequestList req = requestDAO().getRequestById(requestId);
+
+            if (req != null && req.getRequestTypeName().toLowerCase().contains("import")) {
+                requestDAO().forceCompleteRequest(conn, requestId);
+                session.setAttribute("successMessage", "Request marked as completed.");
+            } else {
+                session.setAttribute("errorMessage", "Only import requests can be forcefully completed.");
+            }
+
+        } catch (SQLException e) {
+            e.printStackTrace();
+            session.setAttribute("errorMessage", "Error completing the request.");
+        }
+
+        response.sendRedirect("taskUpdate?requestId=" + requestId + "&submitted=true");
+    }
+
+    private void handleCreateSlip(HttpServletRequest request, HttpServletResponse response,
+                                  int requestId, Users user) throws IOException {
+
+        HttpSession session = request.getSession();
+
+        try {
+            RequestDAO dao = requestDAO();
+            List<RequestDetailItem> items = dao.getRequestDetails(requestId);
+            if (items.isEmpty()) {
+                session.setAttribute("errorMessage", "Request not found");
+                response.sendRedirect("taskUpdate?requestId=" + requestId + "&submitted=true");
+                return;
+            }
+
+            RequestList requestInfo = dao.getRequestById(requestId);
+            String requestType = requestInfo.getRequestTypeName();
+            int requestTypeId = requestInfo.getRequestTypeId();
+
+            ParsedSlipData parsed = parseSlipInput(request, requestId, requestType, dao);
+
+            if (!parsed.invalidQuantities.isEmpty()) {
+                session.setAttribute("errorMessage", "Invalid quantity for: " + String.join(", ", parsed.invalidQuantities));
+                response.sendRedirect("taskUpdate?requestId=" + requestId + "&submitted=true");
+                return;
+            }
+            if (!parsed.exceededMaterials.isEmpty()) {
+                session.setAttribute("errorMessage", "Actual quantity exceeds remaining amount for: " + String.join(", ", parsed.exceededMaterials));
+                response.sendRedirect("taskUpdate?requestId=" + requestId + "&submitted=true");
+                return;
+            }
+            if (!parsed.stockExceededMaterials.isEmpty()) {
+                session.setAttribute("errorMessage", "Actual quantity exceeds stock for: " + String.join(", ", parsed.stockExceededMaterials));
+                response.sendRedirect("taskUpdate?requestId=" + requestId + "&submitted=true");
+                return;
+            }
+            if (!parsed.hasValidData) {
+                session.setAttribute("errorMessage", "Please enter at least one valid actual quantity");
+                response.sendRedirect("taskUpdate?requestId=" + requestId + "&submitted=true");
+                return;
+            }
+
+            try (Connection conn = new DBContext().getConnection()) {
+                conn.setAutoCommit(false);
+
+                boolean success = updateStockAndQuantities(conn, requestId, parsed.materialIds, parsed.actualQuantities, requestType);
+
+                if (success) {
+                    String slipCode = taskLogDAO.generateSlipCode(conn);
+
+                    success = taskLogDAO.insertTaskLogWithDetails(
+                            conn,
+                            requestId,
+                            requestTypeId,
+                            user.getUserId(),
+                            parsed.materialIds,
+                            parsed.actualQuantities,
+                            slipCode
+                    );
+                }
+
+                if (success) {
+                    dao.updateStatusIfCompleted(conn, requestId);
+                    dao.handleExportCompletionForRepair(conn, requestId, user.getUserId());
+                    dao.handleExportCompletionForConstruction(conn, requestId, user.getUserId());
+                }
+
+                if (success) {
+                    conn.commit();
+                    session.setAttribute("successMessage", "Slip created successfully");
+                } else {
+                    conn.rollback();
+                    session.setAttribute("errorMessage", "Failed to create slip");
+                }
+            } catch (SQLException e) {
+                e.printStackTrace();
+                session.setAttribute("errorMessage", "Database error occurred");
+            }
+
+        } catch (SQLException e) {
+            e.printStackTrace();
+            session.setAttribute("errorMessage", "Error processing request");
+        }
+
+        response.sendRedirect("taskUpdate?requestId=" + requestId + "&submitted=true");
+    }
+
+    private boolean updateStockAndQuantities(Connection conn, int requestId,
+                                             List<Integer> materialIds, List<Integer> quantities,
+                                             String requestType) throws SQLException {
+
+        String updateDetailSql = "UPDATE RequestDetail SET ActualQuantity = ActualQuantity + ? WHERE RequestId = ? AND MaterialId = ?";
+        try (PreparedStatement detailStmt = conn.prepareStatement(updateDetailSql)) {
+            for (int i = 0; i < materialIds.size(); i++) {
+                detailStmt.setInt(1, quantities.get(i));
+                detailStmt.setInt(2, requestId);
+                detailStmt.setInt(3, materialIds.get(i));
+                detailStmt.addBatch();
+            }
+            detailStmt.executeBatch();
+        }
+
+        if (requestType.toLowerCase().contains("import")) {
+            String stockSql = "UPDATE Materials SET Quantity = Quantity + ? WHERE MaterialId = ?";
+            try (PreparedStatement stockStmt = conn.prepareStatement(stockSql)) {
+                for (int i = 0; i < materialIds.size(); i++) {
+                    stockStmt.setInt(1, quantities.get(i));
+                    stockStmt.setInt(2, materialIds.get(i));
+                    stockStmt.addBatch();
+                }
+                int[] results = stockStmt.executeBatch();
+                for (int result : results) {
+                    if (result <= 0) {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            String stockSql = "UPDATE Materials SET Quantity = Quantity - ? WHERE MaterialId = ? AND Quantity >= ?";
+            try (PreparedStatement stockStmt = conn.prepareStatement(stockSql)) {
+                for (int i = 0; i < materialIds.size(); i++) {
+                    stockStmt.setInt(1, quantities.get(i));
+                    stockStmt.setInt(2, materialIds.get(i));
+                    stockStmt.setInt(3, quantities.get(i));
+                    stockStmt.addBatch();
+                }
+                int[] results = stockStmt.executeBatch();
+                for (int result : results) {
+                    if (result <= 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private void handleSignSlip(HttpServletRequest request, HttpServletResponse response,
+                                int requestId, Users user) throws ServletException, IOException {
+        HttpSession session = request.getSession();
+        try {
+            List<RequestDetailItem> items = requestDAO().getRequestDetails(requestId);
+
+            try (Connection conn = new DBContext().getConnection()) {
+                TaskLog latestTaskLog = taskLogDAO.getLatestTaskLogByRequestId(conn, requestId);
+                if (items.isEmpty() || latestTaskLog == null) {
+                    session.setAttribute("errorMessage", "No slip data found to print");
+                    response.sendRedirect("taskUpdate?requestId=" + requestId + "&submitted=true");
+                    return;
+                }
+
+                request.setAttribute("requestId", requestId);
+                request.setAttribute("taskLog", latestTaskLog);
+                request.setAttribute("requestType", latestTaskLog.getRequestTypeName());
+                request.setAttribute("note", items.get(0).getNote());
+                request.setAttribute("staffName", latestTaskLog.getStaffName());
+                request.setAttribute("signDate", new java.util.Date());
+
+                request.getRequestDispatcher("slip.jsp").forward(request, response);
+            }
+
+        } catch (SQLException e) {
+            e.printStackTrace();
+            session.setAttribute("errorMessage", "Error generating slip");
+            response.sendRedirect("taskUpdate?requestId=" + requestId + "&submitted=true");
+        }
+    }
+
+    public static class ParsedSlipData {
+        public List<RequestDetailItem> items;
+        public List<Integer> materialIds = new ArrayList<>();
+        public List<Integer> actualQuantities = new ArrayList<>();
+        public boolean hasValidData = false;
+        public List<String> exceededMaterials = new ArrayList<>();
+        public List<String> stockExceededMaterials = new ArrayList<>();
+        public List<String> invalidQuantities = new ArrayList<>();
+    }
+
+    public static ParsedSlipData parseSlipInput(HttpServletRequest request, int requestId, String requestType, RequestDAO requestDAO) throws SQLException {
+        ParsedSlipData data = new ParsedSlipData();
+        data.items = requestDAO.getRequestDetails(requestId);
+
+        for (RequestDetailItem item : data.items) {
+            String actualQtyStr = request.getParameter("actualQty_" + item.getMaterialId());
+            if (actualQtyStr != null && !actualQtyStr.trim().isEmpty()) {
+                try {
+                    int actualQty = Integer.parseInt(actualQtyStr.trim());
+                    if (actualQty > 0) {
+                        int remainingQty = item.getQuantity() - item.getActualQuantity();
+
+                        if ("Export".equalsIgnoreCase(requestType) && actualQty > item.getStockQuantity()) {
+                            data.stockExceededMaterials.add(item.getMaterialName());
+                        }
+                        if (actualQty > remainingQty) {
+                            data.exceededMaterials.add(item.getMaterialName());
+                        }
+
+                        data.materialIds.add(item.getMaterialId());
+                        data.actualQuantities.add(actualQty);
+                        data.hasValidData = true;
+                    }
+                } catch (NumberFormatException e) {
+                    data.invalidQuantities.add(item.getMaterialName());
+                }
+            }
+        }
+
+        return data;
+    }
+}
